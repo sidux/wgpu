@@ -741,8 +741,9 @@ impl crate::Queue for Queue {
                     fence_sync.1.notify_all();
                 });
 
-                let raw = match command_buffers.last() {
-                    Some(&cmd_buf) => cmd_buf.raw.clone(),
+                let last = command_buffers.iter().rev().find_map(|c| c.raw.clone());
+                let raw = match last.clone() {
+                    Some(raw) => raw,
                     None => {
                         // We do not bother adjusting `command_buffer_created_not_submitted`
                         // because we immediately commit this buffer.
@@ -775,14 +776,17 @@ impl crate::Queue for Queue {
                 }
 
                 // only return an extra one if it's extra
-                match command_buffers.last() {
+                match last {
                     Some(_) => None,
                     None => Some(raw),
                 }
             };
 
             for cmd_buffer in command_buffers {
-                cmd_buffer.raw.commit();
+                let Some(raw) = cmd_buffer.raw.as_ref() else {
+                    continue;
+                };
+                raw.commit();
                 // One command buffer per `end_encoding` call moves from the
                 // "created but not yet submitted" bucket into the submitted
                 // set, so update the counter.
@@ -1354,6 +1358,13 @@ pub struct CommandEncoder {
     shared: Arc<AdapterShared>,
     queue_shared: Arc<QueueShared>,
     raw_cmd_buf: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    /// Between `begin_encoding` and `end_encoding`: the label for the Metal command buffer, which
+    /// is only created when the first command needs it (`cmd_buf`). wgpu-core opens a hal command
+    /// buffer for each pass's barriers, which are no-ops on Metal, so most of those stay empty and
+    /// never cost a Metal command buffer.
+    pending_label: Option<Option<String>>,
+    /// Debug groups pushed while there was no Metal command buffer (skipped), to skip their pops.
+    skipped_debug_groups: u32,
     state: CommandState,
     temp: Temp,
     counters: Arc<wgt::HalCounters>,
@@ -1372,7 +1383,8 @@ unsafe impl Sync for CommandEncoder {}
 
 #[derive(Debug)]
 pub struct CommandBuffer {
-    raw: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    /// `None` when nothing was encoded: submitting it does nothing.
+    raw: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     queue_shared: Arc<QueueShared>,
 }
 
