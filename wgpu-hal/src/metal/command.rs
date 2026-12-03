@@ -1,6 +1,7 @@
 use objc2::{
     rc::{autoreleasepool, Retained},
     runtime::ProtocolObject,
+    Message as _,
 };
 use objc2_foundation::{NSRange, NSString, NSUInteger};
 use objc2_metal::{
@@ -15,7 +16,9 @@ use objc2_metal::{
 
 use super::{
     adapter::{self, MAX_BUFFERS},
-    conv, TimestampQuerySupport,
+    conv,
+    icb::IcbDrawKind,
+    TimestampQuerySupport,
 };
 use crate::CommandEncoder as _;
 use alloc::{
@@ -36,6 +39,8 @@ impl Default for super::CommandState {
             acceleration_structure_builder: None,
             render: None,
             compute: None,
+            render_pipeline: None,
+            render_pipeline_icb: None,
             raw_primitive_type: MTLPrimitiveType::Point,
             index: None,
             stage_infos: Default::default(),
@@ -205,7 +210,7 @@ impl super::CommandEncoder {
     }
 
     /// The Metal command buffer, created now if this is the first command since `begin_encoding`.
-    fn cmd_buf(&mut self) -> &Retained<ProtocolObject<dyn MTLCommandBuffer>> {
+    pub(super) fn cmd_buf(&mut self) -> &Retained<ProtocolObject<dyn MTLCommandBuffer>> {
         if self.raw_cmd_buf.is_none() {
             assert!(
                 self.pending_label.is_some(),
@@ -220,7 +225,7 @@ impl super::CommandEncoder {
         self.raw_cmd_buf.as_deref()
     }
 
-    fn enter_blit(&mut self) -> Retained<ProtocolObject<dyn MTLBlitCommandEncoder>> {
+    pub(super) fn enter_blit(&mut self) -> Retained<ProtocolObject<dyn MTLBlitCommandEncoder>> {
         if self.state.blit.is_none() {
             self.leave_acceleration_structure_builder();
             debug_assert!(self.state.render.is_none() && self.state.compute.is_none());
@@ -493,6 +498,8 @@ impl super::CommandEncoder {
 
 impl super::CommandState {
     fn reset(&mut self) {
+        self.render_pipeline = None;
+        self.render_pipeline_icb = None;
         self.storage_buffer_length_map.clear();
         self.vertex_buffer_size_map.clear();
         self.stage_infos.vs.clear();
@@ -564,6 +571,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
         self.state.pending_timer_queries.clear();
         self.pending_label = None;
+        self.deferred_multi_draws.clear();
+        self.deferred_multi_draw_resources.clear();
         let had_command_buffer = self.raw_cmd_buf.is_some();
         // Clear the Option first so the underlying `metal::CommandBuffer` is
         // dropped before we update the counter.
@@ -592,6 +601,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         Ok(super::CommandBuffer {
             raw: self.raw_cmd_buf.take(),
             queue_shared: Arc::clone(&self.queue_shared),
+            _icb_resources: core::mem::take(&mut self.deferred_multi_draw_resources),
         })
     }
 
@@ -599,7 +609,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
     where
         I: Iterator<Item = super::CommandBuffer>,
     {
-        //do nothing
+        // Multi-draw work queued for a pre-pass that was never recorded (say
+        // wgpu-core failed to begin it) must not leak into the next user of
+        // this encoder. `begin_encoding` can't clear it: the pre-pass of a
+        // pass begins its own command buffer before encoding that pass's work.
+        self.deferred_multi_draws.clear();
+        self.deferred_multi_draw_resources.clear();
     }
 
     unsafe fn transition_buffers<'a, T>(&mut self, _barriers: T)
@@ -1301,6 +1316,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn set_render_pipeline(&mut self, pipeline: &super::RenderPipeline) {
         self.state.raw_primitive_type = pipeline.raw_primitive_type;
+        self.state.render_pipeline = Some(pipeline.raw.clone());
+        self.state.render_pipeline_icb = pipeline.icb_raw.clone();
         match pipeline.vs_info {
             Some(ref info) => self.state.stage_infos.vs.assign_from(info),
             None => self.state.stage_infos.vs.clear(),
@@ -1619,6 +1636,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         mut offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        if unsafe { self.defer_multi_draw_via_icb(IcbDrawKind::Draw, buffer, offset, draw_count) } {
+            return;
+        }
         let encoder = self.state.render.as_ref().unwrap();
         for _ in 0..draw_count {
             unsafe {
@@ -1638,6 +1658,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
         mut offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        let kind = {
+            let index = self.state.index.as_ref().unwrap();
+            IcbDrawKind::DrawIndexed {
+                index_buffer: unsafe { index.buffer_ptr.as_ref() }.retain(),
+                index_offset: index.offset,
+                raw_index_type: index.raw_type,
+            }
+        };
+        if unsafe { self.defer_multi_draw_via_icb(kind, buffer, offset, draw_count) } {
+            return;
+        }
         let encoder = self.state.render.as_ref().unwrap();
         let index = self.state.index.as_ref().unwrap();
         for _ in 0..draw_count {
@@ -1661,6 +1692,23 @@ impl crate::CommandEncoder for super::CommandEncoder {
         mut offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        let kind = {
+            let ts = self.state.stage_infos.ts.raw_wg_size;
+            let ms = self.state.stage_infos.ms.raw_wg_size;
+            IcbDrawKind::DrawMeshTasks {
+                threadgroup_sizes: [
+                    ts.width as u32,
+                    ts.height as u32,
+                    ts.depth as u32,
+                    ms.width as u32,
+                    ms.height as u32,
+                    ms.depth as u32,
+                ],
+            }
+        };
+        if unsafe { self.defer_multi_draw_via_icb(kind, buffer, offset, draw_count) } {
+            return;
+        }
         let encoder = self.state.render.as_ref().unwrap();
         for _ in 0..draw_count {
             unsafe {
@@ -1705,6 +1753,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
         _max_count: u32,
     ) {
         unreachable!()
+    }
+
+    unsafe fn encode_deferred_multi_draws(&mut self) {
+        unsafe { self.encode_deferred_icb_generation() }
     }
 
     // compute
