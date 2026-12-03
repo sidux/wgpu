@@ -112,6 +112,7 @@ define_lock_ranks! {
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         BUFFER_POOL,
         DEVICE_TRACE,
+        DEVICE_TRACKER_POOL,
         DEVICE_USAGE_SCOPES,
         HUB_OTHER,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
@@ -127,6 +128,7 @@ define_lock_ranks! {
         BUFFER_INITIALIZATION_STATUS,
         BUFFER_POOL,
         DEVICE_TRACE,
+        DEVICE_TRACKER_POOL,
         DEVICE_USAGE_SCOPES,
         HUB_OTHER,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
@@ -150,6 +152,7 @@ define_lock_ranks! {
         DEVICE_TRACKERS,
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         BUFFER_INITIALIZATION_STATUS,
+        DEVICE_TRACKER_POOL,
         TEXTURE_INITIALIZATION_STATUS,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
     }
@@ -166,6 +169,7 @@ define_lock_ranks! {
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         DEVICE_DEFERRED_DESTROY,
         DEVICE_TRACE,
+        DEVICE_TRACKER_POOL,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
     }
     rank BUFFER_MAP_STATE "Buffer::map_state" followed by {
@@ -202,6 +206,7 @@ define_lock_ranks! {
     rank BUFFER_POOL "BufferPool::buffers" followed by { }
     rank DEVICE_DEFERRED_DESTROY "Device::deferred_destroy" followed by { }
     rank DEVICE_TRACE "Device::trace" followed by { }
+    rank DEVICE_TRACKER_POOL "Device::tracker_pool" followed by { }
     rank DEVICE_USAGE_SCOPES "Device::usage_scopes" followed by { }
     rank HUB_EXTERNAL_TEXTURES "Hub::external_textures" followed by { }
     rank SHARED_TRACKER_INDEX_ALLOCATOR_INNER "SharedTrackerIndexAllocator::inner" followed by { }
